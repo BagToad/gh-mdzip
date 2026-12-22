@@ -27,7 +27,12 @@ jobs:
       - run: go build -trimpath .
       - name: Check formatting
         shell: bash
-        run: test -z "$(gofmt -l .)"
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
 
   shells:
     name: ${{ matrix.shell }} / ${{ matrix.os }}
