@@ -1,4 +1,4 @@
-package setup
+package setup_test
 
 import (
 	"bytes"
@@ -12,21 +12,57 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/BagToad/gh-mdzip/internal/app"
+	"github.com/BagToad/gh-mdzip/internal/fixtures"
+	"github.com/BagToad/gh-mdzip/internal/setup"
 )
 
 type captured struct {
 	Args  []string
 	Stdin string
+	Body  string
 }
 
 func TestMain(m *testing.M) {
-	if os.Getenv("MDZIP_SETUP_HELPER") == "1" {
+	dispatch := os.Getenv("MDZIP_SETUP_DISPATCH") == "1"
+	integration := os.Getenv("MDZIP_SETUP_INTEGRATION") == "1"
+	if (dispatch || integration) && len(os.Args) > 1 && os.Args[1] == "mdzip" {
+		os.Exit(app.Run("fixture", os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	if dispatch && len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("gh version 2.103.3 (fixture)")
+		os.Exit(0)
+	}
+	if dispatch && len(os.Args) == 3 && os.Args[1] == "alias" && os.Args[2] == "list" {
+		fmt.Print(os.Getenv("MDZIP_SETUP_ALIASES"))
+		os.Exit(0)
+	}
+	if os.Getenv("MDZIP_SETUP_HELPER") == "1" || dispatch {
 		input, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(91)
 		}
-		if err := json.NewEncoder(os.Stdout).Encode(captured{os.Args[1:], string(input)}); err != nil {
+		result := captured{Args: os.Args[1:], Stdin: string(input)}
+		if dispatch {
+			for i, arg := range result.Args {
+				if arg == "--body-file" && i+1 < len(result.Args) {
+					filename := result.Args[i+1]
+					if strings.EqualFold(filepath.Ext(filename), ".mdz") {
+						fmt.Fprintln(os.Stderr, "archive bytes forwarded as a plain native body")
+						os.Exit(93)
+					}
+					body, err := os.ReadFile(filename)
+					if err != nil {
+						fmt.Fprintln(os.Stderr, err)
+						os.Exit(94)
+					}
+					result.Body = string(body)
+				}
+			}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 			os.Exit(92)
 		}
 		fmt.Fprint(os.Stderr, "native stderr\n")
@@ -158,7 +194,7 @@ func TestShellSetupPreservesArgumentsStreamsAndExit(t *testing.T) {
 	executable := helper(t)
 	for _, shell := range shells(t) {
 		t.Run(shell, func(t *testing.T) {
-			setup, err := Script(shell, executable)
+			script, err := setup.Script(shell, executable)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -167,13 +203,19 @@ func TestShellSetupPreservesArgumentsStreamsAndExit(t *testing.T) {
 				args  []string
 				route bool
 			}{
-				{"ordinary", []string{"issue", "create", "--title", "quotes ' \" $; 雪", "--body", ""}, false},
+				{"ordinary", []string{"issue", "create", "--title", "quotes ' \" $; 雪", "--body", ""}, true},
+				{"native version", []string{"--version"}, true},
 				{"attachment", []string{"issue", "create", "--attach", "report # 雪.mdz", "--title", "a,b"}, true},
 				{"equals", []string{"pr", "edit", "--attach=space name.mdz"}, true},
+				{"body file", []string{"issue", "create", "--body-file", "report # 雪.MDZ"}, true},
+				{"body equals", []string{"issue", "edit", "--body-file=report file.mdz"}, true},
+				{"body short", []string{"pr", "comment", "-F", "report file.mdz"}, true},
+				{"body joined", []string{"pr", "comment", "-Freport file.mdz"}, true},
+				{"alias with hidden flag", []string{"report", "report.mdz"}, true},
 				{"explicit extension", []string{"mdzip", "pr", "comment", "2", "--attach", "report.mdz"}, false},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					stdout, stderr, code := runShell(t, shell, setup+scriptInvocation(shell, test.args), strings.NewReader("input\nwith bytes\n"), true)
+					stdout, stderr, code := runShell(t, shell, script+scriptInvocation(shell, test.args), strings.NewReader("input\nwith bytes\n"), true)
 					if code != 37 {
 						t.Fatalf("exit %d, want 37; stderr=%s stdout=%s", code, stderr, stdout)
 					}
@@ -186,7 +228,7 @@ func TestShellSetupPreservesArgumentsStreamsAndExit(t *testing.T) {
 					}
 					want := test.args
 					if test.route {
-						want = append([]string{"mdzip"}, want...)
+						want = append([]string{"mdzip", "--"}, want...)
 					}
 					if !reflect.DeepEqual(got.Args, want) || got.Stdin != "input\nwith bytes\n" {
 						t.Fatalf("got %#v, want args %#v and original stdin", got, want)
@@ -194,7 +236,7 @@ func TestShellSetupPreservesArgumentsStreamsAndExit(t *testing.T) {
 				})
 			}
 			if shell == "pwsh" {
-				stdout, stderr, code := runShell(t, shell, setup+"'pipeline body' | gh issue comment 1 --attach report.mdz\nexit $LASTEXITCODE\n", nil, true)
+				stdout, stderr, code := runShell(t, shell, script+"'pipeline body' | gh issue comment 1 --body-file report.mdz\nexit $LASTEXITCODE\n", nil, true)
 				var got captured
 				if err := json.Unmarshal(stdout, &got); err != nil || code != 37 || strings.TrimSpace(got.Stdin) != "pipeline body" {
 					t.Fatalf("PowerShell pipeline lost: stdout=%s stderr=%s exit=%d err=%v", stdout, stderr, code, err)
@@ -217,13 +259,16 @@ func TestShellSetupKeepsRealNativeVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("MDZIP_SETUP_INTEGRATION", "1")
+	t.Setenv("GH_PATH", executable)
+	frontend := helper(t)
 	for _, shell := range shells(t) {
 		t.Run(shell, func(t *testing.T) {
-			setup, err := Script(shell, executable)
+			script, err := setup.Script(shell, frontend)
 			if err != nil {
 				t.Fatal(err)
 			}
-			stdout, stderr, code := runShell(t, shell, setup+scriptInvocation(shell, []string{"--version"}), nil, false)
+			stdout, stderr, code := runShell(t, shell, script+scriptInvocation(shell, []string{"--version"}), nil, false)
 			if code != 0 || !bytes.Equal(stdout, want) || len(stderr) != 0 {
 				t.Fatalf("real native version changed: stdout=%s stderr=%s exit=%d", stdout, stderr, code)
 			}
@@ -243,11 +288,11 @@ func TestPowerShellNativeFailureStatus(t *testing.T) {
 		t.Skip("PowerShell unavailable on this machine")
 	}
 	executable := helper(t)
-	setup, err := Script("pwsh", executable)
+	script, err := setup.Script("pwsh", executable)
 	if err != nil {
 		t.Fatal(err)
 	}
-	probe := setup + `
+	probe := script + `
 gh --version
 if ($?) { throw 'native failure became success' }
 if ($LASTEXITCODE -ne 37) { throw 'numeric native status changed' }
@@ -266,7 +311,7 @@ exit 0
 	}
 	for _, command := range []string{
 		"& " + quote("pwsh", executable) + " --version",
-		setup + "\ngh --version",
+		script + "\ngh --version",
 	} {
 		cmd := exec.Command("pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
 		cmd.Env = append(isolatedEnvironment(t.TempDir()), "MDZIP_SETUP_HELPER=1")
@@ -277,5 +322,49 @@ exit 0
 		if !ok || exit.ExitCode() != 1 || errOut.String() != "native stderr\n" {
 			t.Fatalf("enclosing PowerShell -Command status changed: exit=%v stdout=%s stderr=%s", err, &out, &errOut)
 		}
+
+	}
+}
+
+func TestShellDispatchTransformsBodyFilesAndHiddenAliasInputs(t *testing.T) {
+	executable := helper(t)
+	t.Setenv("MDZIP_SETUP_DISPATCH", "1")
+	t.Setenv("GH_PATH", executable)
+	data, err := fixtures.Files.ReadFile("testdata/image.mdz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filename := filepath.Join(t.TempDir(), "report # 雪.MDZ")
+	if err := os.WriteFile(filename, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	expansion := "issue create --title fixture --body-file '" + filename + "'"
+	t.Setenv("MDZIP_SETUP_ALIASES", fmt.Sprintf("report: %q\n", expansion))
+	for _, shell := range shells(t) {
+		t.Run(shell, func(t *testing.T) {
+			script, err := setup.Script(shell, executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{
+				{"issue", "create", "--title", "fixture", "-F" + filename, "--attach", "extra.png"},
+				{"report", "--attach", "extra.png"},
+			} {
+				stdout, stderr, code := runShell(t, shell, script+scriptInvocation(shell, args), strings.NewReader("preserved stdin\n"), false)
+				if code != 37 || string(stderr) != "native stderr\n" {
+					t.Fatalf("dispatch failed: exit=%d stderr=%s stdout=%s", code, stderr, stdout)
+				}
+				var got captured
+				if err := json.Unmarshal(stdout, &got); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(got.Body, "**formatted**") || got.Stdin != "preserved stdin\n" {
+					t.Fatalf("body or stdin not preserved: %#v", got)
+				}
+				if strings.Contains(strings.Join(got.Args, "\n"), filename) {
+					t.Fatal("original archive path reached the native command")
+				}
+			}
+		})
 	}
 }

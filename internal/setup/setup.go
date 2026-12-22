@@ -1,4 +1,4 @@
-// Package setup emits opt-in shell functions. It never edits shell configuration.
+// Package setup emits opt-in shell integration. It never edits shell profiles.
 package setup
 
 import (
@@ -18,15 +18,9 @@ gh() {
     command %s "$@"
     return $?
   fi
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
-      --attach|--attach=*) command %s mdzip "$@"; return $? ;;
-    esac
-  done
-  command %s "$@"
+  command %s mdzip -- "$@"
 }
-`, posix, posix, posix), nil
+`, posix, posix), nil
 	case "fish":
 		fish := "'" + strings.NewReplacer(`\`, `\\`, "'", `\'`).Replace(posixPath) + "'"
 		return fmt.Sprintf(`function gh
@@ -34,25 +28,14 @@ gh() {
     command %s $argv
     return $status
   end
-  for arg in $argv
-    if test "$arg" = --attach; or string match -q -- '--attach=*' "$arg"
-      command %s mdzip $argv
-      return $status
-    end
-  end
-  command %s $argv
+  command %s mdzip -- $argv
 end
-`, fish, fish, fish), nil
+`, fish, fish), nil
 	case "powershell", "pwsh":
 		ps := "'" + strings.ReplaceAll(executable, "'", "''") + "'"
 		proxy := fmt.Sprintf(`$nativeArgs = $args
 if (-not ($args.Count -gt 0 -and $args[0] -eq 'mdzip')) {
-  foreach ($arg in $args) {
-    if ($arg -ceq '--attach' -or $arg -clike '--attach=*') {
-      $nativeArgs = @('mdzip') + $args
-      break
-    }
-  }
+  $nativeArgs = @('mdzip', '--') + $args
 }
 if ($MyInvocation.ExpectingInput) {
   $input | & %s @nativeArgs

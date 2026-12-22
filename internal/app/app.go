@@ -13,11 +13,11 @@ import (
 	"github.com/BagToad/gh-mdzip/internal/setup"
 )
 
-const help = `gh mdzip: one document, ready to attach.
+const help = `gh mdzip: one document, ready to post.
 
 Usage:
-  gh mdzip issue {create|edit|comment} [native flags] --attach report.mdz
-  gh mdzip pr    {create|edit|comment} [native flags] --attach report.mdz
+  gh mdzip issue {create|edit|comment} [native flags] --body-file report.mdz
+  gh mdzip pr    {create|edit|comment} [native flags] -F report.mdz
   gh mdzip setup {bash|zsh|fish|powershell}
   gh mdzip --version
 
@@ -25,18 +25,28 @@ The MDZip entry-point Markdown becomes the body. Referenced images and videos
 are uploaded by the GitHub CLI. Other native arguments and attachments keep working.
 Without an MDZip, commands pass through unchanged.
 
-Use one MDZip per command, without another body, template, editor, or recovery
-source. Use Markdown links/images for local media; HTML local media is rejected.
+--attach report.mdz remains supported. Ordinary image/video attachments can be
+added to either form. Use one archive and no other --body or --body-file source,
+even empty values. Nonempty --template and --recover conflict with archive bodies.
+Create commands can use --editor; comment commands cannot. --fill keeps working.
+--web and PR --dry-run require a text-only archive and no attachments; comment
+--web and --delete-last cannot take an archive body. False boolean flags are inert.
+PR --web cannot use --fill or --fill-first: that native path replaces the body.
+Use Markdown links/images for local media; HTML local media is rejected.
 Only the entry point is published, not linked pages or unused archive files.
 Requires GitHub CLI 2.103.0 or newer. Learn more: https://mdzip.org/
 `
 
 func Run(version string, args []string, in io.Reader, out, stderr io.Writer) int {
-	if len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h")) {
+	dispatch := len(args) > 0 && args[0] == "--"
+	if dispatch {
+		args = args[1:]
+	}
+	if !dispatch && (len(args) == 0 || (len(args) == 1 && (args[0] == "--help" || args[0] == "-h"))) {
 		fmt.Fprint(out, help)
 		return 0
 	}
-	if len(args) == 1 && args[0] == "--version" {
+	if !dispatch && len(args) == 1 && args[0] == "--version" {
 		fmt.Fprintf(out, "gh-mdzip %s\n", version)
 		return 0
 	}
@@ -45,7 +55,11 @@ func Run(version string, args []string, in io.Reader, out, stderr io.Writer) int
 		fmt.Fprintf(stderr, "gh mdzip: %v\n", err)
 		return 1
 	}
-	return (&application{client: client, io: native.Streams{In: in, Out: out, Err: stderr}}).execute(args)
+	a := &application{client: client, io: native.Streams{In: in, Out: out, Err: stderr}}
+	if !dispatch && args[0] == "setup" {
+		return a.status(a.configure(args[1:]))
+	}
+	return a.execute(args)
 }
 
 type application struct {
@@ -54,7 +68,11 @@ type application struct {
 }
 
 func (a *application) execute(args []string) int {
-	if err := a.run(args); err != nil {
+	return a.status(a.run(args))
+}
+
+func (a *application) status(err error) int {
+	if err != nil {
 		var exit *native.ExitError
 		if errors.As(err, &exit) {
 			return exit.Code
@@ -65,62 +83,55 @@ func (a *application) execute(args []string) int {
 	return 0
 }
 
-func (a *application) run(args []string) (result error) {
-	if args[0] == "setup" {
-		if len(args) != 2 {
-			return fmt.Errorf("usage: gh mdzip setup {bash|zsh|fish|powershell}")
-		}
-		script, err := setup.Script(args[1], a.client.Path())
-		if err != nil {
-			return err
-		}
-		_, err = io.WriteString(a.io.Out, script)
+func (a *application) configure(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: gh mdzip setup {bash|zsh|fish|powershell}")
+	}
+	script, err := setup.Script(args[0], a.client.Path())
+	if err != nil {
 		return err
 	}
+	_, err = io.WriteString(a.io.Out, script)
+	return err
+}
+
+func (a *application) run(args []string) (result error) {
 	original := args
-	if !potentialAttachment(args) {
+	var err error
+	args, err = a.resolveAliases(args)
+	if err != nil {
+		return err
+	}
+	at := scan(args, nativeFlags()).commandAt
+	if at < 0 || (args[at] != "issue" && args[at] != "pr") {
 		return a.client.Run(original, a.io)
 	}
-	var v *invocation
-	var target attachment
-	var path string
-	for depth := 0; ; depth++ {
-		var err error
-		v, err = parse(args)
-		if err != nil || v.enabled("help") {
-			return a.client.Run(original, a.io)
+	v, err := parse(args)
+	if err != nil {
+		if possibleArchive(args) {
+			return fmt.Errorf("cannot safely process MDZip body flags: %w", err)
 		}
-		target, path, err = v.mdzip()
-		if err != nil {
-			return err
-		}
-		if path == "" {
-			return a.client.Run(original, a.io)
-		}
-		if v.supported() {
-			break
-		}
-		if depth >= 8 {
-			return fmt.Errorf("command alias expansion is recursive or too deep")
-		}
-		expanded, found, err := expandAlias(a.client, args, v)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return a.client.Run(original, a.io)
-		}
-		args = expanded
+		return a.client.Run(original, a.io)
 	}
-	if err := v.preflight(); err != nil {
+	if !v.supported() || v.enabled("help") {
+		return a.client.Run(original, a.io)
+	}
+	source, err := v.mdzip()
+	if err != nil {
+		return err
+	}
+	if source == nil {
+		return a.client.Run(original, a.io)
+	}
+	if err := v.preflight(*source); err != nil {
 		return err
 	}
 	if err := a.checkVersion(); err != nil {
 		return err
 	}
-	prepared, err := bundle.Prepare(path)
+	prepared, err := bundle.Prepare(source.path)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return fmt.Errorf("%s: %w", source.path, err)
 	}
 	defer func() {
 		if err := prepared.Close(); err != nil {
@@ -131,10 +142,10 @@ func (a *application) run(args []string) (result error) {
 			}
 		}
 	}()
-	if len(prepared.Attachments)+len(v.attachments)-1 > 50 {
-		return fmt.Errorf("expanded attachments exceed the native limit of 50 files")
+	if err := v.mediaPreflight(*source, len(prepared.Attachments)); err != nil {
+		return err
 	}
-	return a.client.Run(v.replace(args, target, prepared.BodyFile, prepared.Attachments), a.io)
+	return a.client.Run(v.replace(args, *source, prepared.BodyFile, prepared.Attachments), a.io)
 }
 
 var ghVersion = regexp.MustCompile(`gh version (\d+)\.(\d+)\.`)
@@ -151,7 +162,7 @@ func (a *application) checkVersion() error {
 	major, _ := strconv.Atoi(string(match[1]))
 	minor, _ := strconv.Atoi(string(match[2]))
 	if major < 2 || (major == 2 && minor < 103) {
-		return fmt.Errorf("MDZip attachments require gh 2.103.0 or newer; upgrade native gh")
+		return fmt.Errorf("MDZip bodies require gh 2.103.0 or newer; upgrade native gh")
 	}
 	return nil
 }

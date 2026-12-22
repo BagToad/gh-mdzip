@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -64,6 +65,14 @@ func TestExactPassThrough(t *testing.T) {
 		{"issue", "create", "--attach", "ordinary.png#alt", "--body", "body"},
 		{"pr", "edit", "--attach=ordinary.png", "--new-native-flag"},
 		{"issue", "create", "--attach", "missing.mdz", "--help"},
+		{"issue", "create", "--body-file", "ordinary.md", "--attach", "ordinary.png"},
+		{"issue", "comment", "1", "-F", "-"},
+		{"pr", "edit", "-Fordinary.md"},
+		{"pr", "edit", "--body-file=ordinary.md"},
+		{"issue", "create", "--title", "--body-file=report.mdz", "--body", "ordinary"},
+		{"issue", "create", "--label", "-Freport.mdz", "--body", "ordinary"},
+		{"issue", "comment", "1", "--", "-Freport.mdz"},
+		{"pr", "create", "--body-file", "missing.mdz", "--help"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var out, stderr bytes.Buffer
@@ -81,7 +90,7 @@ func TestExactPassThrough(t *testing.T) {
 			if code := app.execute(args); code != 37 {
 				t.Fatalf("exit code %d, want 37", code)
 			}
-			if stderr.Len() != 0 || len(client.outputs) != 0 || len(client.calls) != 1 {
+			if stderr.Len() != 0 || nonAliasOutputs(client.outputs) || len(client.calls) != 1 {
 				t.Fatalf("pass-through performed extra work: outputs=%v stderr=%s", client.outputs, &stderr)
 			}
 		})
@@ -134,8 +143,8 @@ func TestSixCommandFamilies(t *testing.T) {
 func TestPreflightBeforeNativeMutation(t *testing.T) {
 	file := archivePath(t, "image")
 	for _, extra := range [][]string{
-		{"--body="}, {"-bbody"}, {"-F", "-"}, {"--editor"}, {"-e"}, {"--web"},
-		{"--template", "bug"}, {"--recover", "state"}, {"--delete-last"}, {"--dry-run"},
+		{"--body="}, {"-bbody"}, {"-F", "-"}, {"--web"},
+		{"--template", "bug"}, {"--recover", "state"},
 		{"--attach", file}, {"--attach", file + "#alt"},
 	} {
 		t.Run(strings.Join(extra, " "), func(t *testing.T) {
@@ -159,6 +168,242 @@ func TestPreflightBeforeNativeMutation(t *testing.T) {
 		if len(client.calls) != 0 {
 			t.Fatal("invalid archive reached native mutation")
 		}
+	}
+
+}
+
+type unreadableInput struct{}
+
+func (unreadableInput) Read([]byte) (int, error) { panic("preflight read stdin") }
+
+func TestBodyFileFormsAndMixedAttachments(t *testing.T) {
+	for _, group := range []string{"issue", "pr"} {
+		for _, action := range []string{"create", "edit", "comment", "new"} {
+			for _, form := range []string{"long", "equals", "short", "joined", "short equals"} {
+				t.Run(group+"/"+action+"/"+form, func(t *testing.T) {
+					filename := archivePath(t, "image")
+					upper := strings.TrimSuffix(filename, ".mdz") + ".MDZ"
+					if err := os.Rename(filename, upper); err != nil {
+						t.Fatal(err)
+					}
+					flag := map[string][]string{
+						"long": {"--body-file", upper}, "equals": {"--body-file=" + upper},
+						"short": {"-F", upper}, "joined": {"-F" + upper}, "short equals": {"-F=" + upper},
+					}[form]
+					args := append([]string{"-RBagToad/example", group}, flag...)
+					args = append(args, action, "--attach", "extra one.png", "--", "123")
+					client := &fakeCLI{run: func(got []string, _ native.Streams) error {
+						parsed, err := parse(got)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if len(parsed.bodyFiles) != 1 || parsed.bodyFiles[0].value == upper {
+							t.Fatalf("archive forwarded as plain native body: %v", got)
+						}
+						body, err := os.ReadFile(parsed.bodyFiles[0].value)
+						if err != nil || !bytes.Contains(body, []byte("**formatted**")) {
+							t.Fatalf("wrong staged Markdown: %s (%v)", body, err)
+						}
+						if len(parsed.attachments) != 2 || parsed.attachments[1].value != "extra one.png" {
+							t.Fatalf("ordinary attachment lost or reordered: %v", got)
+						}
+						if !reflect.DeepEqual(got[len(got)-2:], []string{"--", "123"}) {
+							t.Fatal("real delimiter changed")
+						}
+						return nil
+					}}
+					a := &application{client: client, io: native.Streams{Err: io.Discard}}
+					if err := a.run(args); err != nil {
+						t.Fatal(err)
+					}
+					if len(client.calls) != 1 {
+						t.Fatal("native command was not invoked exactly once")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestArchiveSourceConflictsBeforeInputOrNativeCalls(t *testing.T) {
+	file := archivePath(t, "image")
+	for _, source := range [][]string{{"--body-file", file}, {"--attach", file}, {"-F" + file}} {
+		for _, extra := range [][]string{
+			{"--body", ""}, {"-bother"}, {"--body-file", "-"}, {"-Fplain.md"},
+			{"--body-file="}, {"--body-file", file}, {"--attach", file},
+			{"--template", "bug"}, {"--recover", "recovery.json"},
+		} {
+			for _, reverse := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%v/%v/reverse=%t", source, extra, reverse), func(t *testing.T) {
+					args := []string{"issue", "create"}
+					if reverse {
+						args = append(append(args, extra...), source...)
+					} else {
+						args = append(append(args, source...), extra...)
+					}
+					client := &fakeCLI{}
+					a := &application{client: client, io: native.Streams{In: unreadableInput{}, Err: io.Discard}}
+					err := a.run(args)
+					if err == nil || !strings.Contains(err.Error(), "--") {
+						t.Fatalf("missing precise flag conflict: %v", err)
+					}
+					if len(client.calls) != 0 || nonAliasOutputs(client.outputs) {
+						t.Fatalf("conflict reached native execution: calls=%v outputs=%v", client.calls, client.outputs)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestNativeCompatibleArchiveModes(t *testing.T) {
+	for _, test := range []struct {
+		name, group, action, fixture string
+		flags                        []string
+		wantErr                      string
+	}{
+		{"create editor", "issue", "create", "image", []string{"--editor"}, ""},
+		{"create false modes", "pr", "create", "image", []string{"--editor=false", "--web=false", "--dry-run=false"}, ""},
+		{"fill", "pr", "create", "image", []string{"--fill"}, ""},
+		{"fill first", "pr", "create", "image", []string{"--fill-first"}, ""},
+		{"fill verbose", "pr", "create", "image", []string{"--fill-verbose"}, ""},
+		{"empty template recovery", "issue", "create", "image", []string{"--template=", "--recover="}, ""},
+		{"text web", "issue", "create", "text", []string{"--web"}, ""},
+		{"text dry run", "pr", "create", "text", []string{"--dry-run"}, ""},
+		{"web fill body loss", "pr", "create", "text", []string{"--web", "--fill"}, "--fill"},
+		{"web fill first body loss", "pr", "create", "text", []string{"--web", "--fill-first"}, "--fill-first"},
+		{"web false fill", "pr", "create", "text", []string{"--web", "--fill=false", "--fill-first=false"}, ""},
+		{"web fill verbose", "pr", "create", "text", []string{"--web", "--fill-verbose"}, ""},
+		{"media web", "issue", "create", "image", []string{"--web"}, "--web"},
+		{"media dry run", "pr", "create", "image", []string{"--dry-run"}, "--dry-run"},
+		{"text extra media web", "issue", "create", "text", []string{"--web", "--attach", "extra.png"}, "--web"},
+		{"comment editor", "issue", "comment", "text", []string{"--editor"}, "--editor"},
+		{"comment web", "pr", "comment", "text", []string{"--web"}, "--web"},
+		{"comment delete", "pr", "comment", "text", []string{"--delete-last"}, "--delete-last"},
+		{"comment false modes", "pr", "comment", "image", []string{"--editor=false", "--web=false", "--delete-last=false"}, ""},
+		{"edit last", "issue", "comment", "image", []string{"--edit-last"}, ""},
+		{"empty archive", "issue", "edit", "empty", nil, ""},
+		{"clustered source", "pr", "create", "text", nil, ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			file := archivePath(t, test.fixture)
+			args := []string{test.group, test.action, "--body-file", file}
+			if test.name == "clustered source" {
+				args = []string{test.group, test.action, "-dfF" + file}
+			}
+			args = append(args, test.flags...)
+			client := &fakeCLI{run: func(got []string, _ native.Streams) error {
+				if test.name == "clustered source" && !slices.Contains(got, "-df") {
+					t.Fatalf("short boolean cluster lost: %v", got)
+				}
+				return nil
+			}}
+			a := &application{client: client, io: native.Streams{Err: io.Discard}}
+			err := a.run(args)
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) || len(client.calls) != 0 {
+					t.Fatalf("got %v, native calls=%v", err, client.calls)
+				}
+			} else if err != nil || len(client.calls) != 1 {
+				t.Fatalf("compatible mode rejected: %v", err)
+			}
+		})
+	}
+}
+
+func TestAliasesCanSupplyBodyFileWithoutAnExplicitSourceFlag(t *testing.T) {
+	file := archivePath(t, "text")
+	for _, test := range []struct {
+		args    []string
+		aliases string
+	}{
+		{[]string{"report", file}, "report: 'issue create -F \"$1\"'\n"},
+		{[]string{"report"}, fmt.Sprintf("report: %q\n", "issue create --body-file '"+file+"'")},
+		{[]string{"report", "--body-file", file}, "report: issue create\n"},
+	} {
+		client := &fakeCLI{aliases: test.aliases, run: func(args []string, _ native.Streams) error {
+			v, err := parse(args)
+			if err != nil || len(v.bodyFiles) != 1 || v.bodyFiles[0].value == file {
+				t.Fatalf("alias sent archive bytes to native gh: args=%v err=%v", args, err)
+			}
+			return nil
+		}}
+		a := &application{client: client, io: native.Streams{Err: io.Discard}}
+		if err := a.run(test.args); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func nonAliasOutputs(calls [][]string) bool {
+	for _, args := range calls {
+		if !reflect.DeepEqual(args, []string{"alias", "list"}) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNestedAliasesCannotForwardArchiveBodies(t *testing.T) {
+	file := archivePath(t, "image")
+	for _, group := range []string{"issue", "pr"} {
+		for _, form := range [][]string{
+			{"--body-file", file}, {"--body-file=" + file}, {"-F", file}, {"-F" + file},
+			{"--attach", file}, nil,
+		} {
+			t.Run(fmt.Sprintf("%s/%v", group, form), func(t *testing.T) {
+				expansion := group + " comment 123"
+				if form == nil {
+					expansion += " --body-file '" + file + "'"
+				}
+				client := &fakeCLI{
+					aliases: fmt.Sprintf("%q: %q\n", group+" report", expansion),
+					run: func(args []string, _ native.Streams) error {
+						v, err := parse(args)
+						if err != nil || len(v.bodyFiles) != 1 || v.bodyFiles[0].value == file {
+							t.Fatalf("nested alias forwarded ZIP body: %v (%v)", args, err)
+						}
+						if !slices.Contains(args, "-RBagToad/example") {
+							t.Fatal("interspersed alias flag was lost")
+						}
+						return nil
+					},
+				}
+				args := append([]string{group, "-RBagToad/example", "report"}, form...)
+				a := &application{client: client, io: native.Streams{In: unreadableInput{}, Err: io.Discard}}
+				if err := a.run(args); err != nil || len(client.calls) != 1 {
+					t.Fatalf("nested alias failed: %v calls=%v", err, client.calls)
+				}
+			})
+		}
+	}
+	client := &fakeCLI{aliases: fmt.Sprintf("%q: %q\n", "issue report", "issue comment 123 -F '"+file+"'")}
+	a := &application{client: client, io: native.Streams{In: unreadableInput{}, Err: io.Discard}}
+	if err := a.run([]string{"issue", "report", "--body", ""}); err == nil || len(client.calls) != 0 || nonAliasOutputs(client.outputs) {
+		t.Fatal("nested alias bypassed source conflict preflight")
+	}
+}
+
+func TestOtherNativeCommandsKeepTheirOwnFlagMeanings(t *testing.T) {
+	for _, args := range [][]string{
+		{"api", "user", "-F", "field=report.mdz"},
+		{"api", "--raw-field", "value=--body-file=report.mdz"},
+		{"repo", "view", "--json", "url"},
+		{"ordinary", "--body-file", "plain.md"},
+	} {
+		client := &fakeCLI{aliases: "ordinary: issue create\n"}
+		a := &application{client: client, io: native.Streams{Err: io.Discard}}
+		if err := a.run(args); err != nil {
+			t.Fatal(err)
+		}
+		if len(client.calls) != 1 || !reflect.DeepEqual(client.calls[0], args) {
+			t.Fatalf("unrelated native call changed: %v", client.calls)
+		}
+	}
+	client := &fakeCLI{}
+	a := &application{client: client, io: native.Streams{Err: io.Discard}}
+	if err := a.run([]string{"issue", "create", "--unknown-native-flag", "--body-file", "report.mdz"}); err == nil || len(client.calls) != 0 {
+		t.Fatal("unparsed archive body flags were forwarded as a plain native file")
 	}
 }
 
@@ -239,6 +484,24 @@ func TestExpandedAttachmentLimit(t *testing.T) {
 		}
 		if total == 51 && (err == nil || len(client.calls) != 0) {
 			t.Fatal("51 expanded attachments accepted")
+		}
+	}
+}
+
+func TestBodyFileDoesNotConsumeAnAttachmentSlot(t *testing.T) {
+	for _, total := range []int{50, 51} {
+		client := &fakeCLI{}
+		a := &application{client: client, io: native.Streams{Err: io.Discard}}
+		args := []string{"issue", "create", "-F", archivePath(t, "image")}
+		for i := 1; i < total; i++ {
+			args = append(args, "--attach", fmt.Sprintf("extra-%d.png", i))
+		}
+		err := a.run(args)
+		if total == 50 && (err != nil || len(client.calls) != 1) {
+			t.Fatalf("body source consumed an attachment slot: %v", err)
+		}
+		if total == 51 && (err == nil || len(client.calls) != 0) {
+			t.Fatal("body-file media expansion exceeded the native attachment limit")
 		}
 	}
 }

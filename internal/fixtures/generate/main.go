@@ -71,6 +71,9 @@ func generate() error {
 		"text": {
 			text("index.md", "Only a body.\n"),
 		},
+		"empty": {
+			text("index.md", ""),
+		},
 		"single": {
 			text("report.MARKDOWN", "The only content document.\n"),
 			text("README.md", "Support content.\n"),
