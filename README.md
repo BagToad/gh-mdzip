@@ -14,6 +14,8 @@ gh extension install BagToad/gh-mdzip
 
 Optional agent usage skill: `gh skill install BagToad/gh-mdzip gh-mdzip@v0.0.2`.
 
+In a shell that loads this setup, `gh-mdzip` is a drop-in proxy for your usual `gh` commands. Give agents the optional skill or add this to their guidance: "`--body-file`/`-F` also accepts a self-contained `.mdz` document and uploads its referenced media."
+
 Run the setup command for your shell:
 
 | Shell | Command |
