@@ -505,3 +505,25 @@ func TestBodyFileDoesNotConsumeAnAttachmentSlot(t *testing.T) {
 		}
 	}
 }
+
+func TestAliasFileArgumentsPreserveWindowsPathsWithoutChangingMetadata(t *testing.T) {
+	path := `C:\reports\field report # 雪.mdz`
+	for _, fileFlag := range [][]string{
+		{"--body-file", `C:reportsfield report # 雪.mdz`},
+		{"--body-file=C:reportsfield report # 雪.mdz"},
+		{`-FC:reportsfield report # 雪.mdz`},
+	} {
+		words := append([]string{"issue", "create", "--title", "C:reportsfield report # 雪.mdz"}, fileFlag...)
+		err := restoreAliasFileArguments(`issue create --title "$1" --body-file "$1"`, words, []string{path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := parse(words)
+		if err != nil || len(v.bodyFiles) != 1 || v.bodyFiles[0].value != path {
+			t.Fatalf("Windows file argument damaged: %v (%v)", words, err)
+		}
+		if words[3] != "C:reportsfield report # 雪.mdz" {
+			t.Fatal("repair changed native metadata interpolation")
+		}
+	}
+}

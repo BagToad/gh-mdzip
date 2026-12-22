@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/BagToad/gh-mdzip/internal/native"
@@ -35,6 +37,8 @@ func expandAlias(expansion string, args []string, positions []int) ([]string, er
 	}
 	var extra []string
 	last := positions[len(positions)-1]
+	template := expansion
+	parameters := args[last+1:]
 	for i, arg := range args[last+1:] {
 		if !strings.Contains(expansion, "$") {
 			extra = append(extra, arg)
@@ -49,6 +53,11 @@ func expandAlias(expansion string, args []string, positions []int) ([]string, er
 	if err != nil {
 		return nil, fmt.Errorf("parse command alias: %w", err)
 	}
+	if runtime.GOOS == "windows" {
+		if err := restoreAliasFileArguments(template, words, parameters); err != nil {
+			return nil, err
+		}
+	}
 	out := append([]string{}, args[:positions[0]]...)
 	next := 0
 	for i := positions[0]; i <= last; i++ {
@@ -60,6 +69,53 @@ func expandAlias(expansion string, args []string, positions []int) ([]string, er
 	}
 	out = append(out, words...)
 	return append(out, extra...), nil
+}
+
+// Native alias interpolation passes quoted Windows paths through POSIX shlex,
+// which removes their backslashes. Restore only complete file parameters after
+// tokenization; metadata values and non-parameter alias syntax remain native.
+func restoreAliasFileArguments(template string, words, parameters []string) error {
+	tokens, err := shlex.Split(template)
+	if err != nil {
+		return fmt.Errorf("parse command alias template: %w", err)
+	}
+	files := func(v *invocation) []option {
+		var out []option
+		for _, o := range v.options {
+			if o.name == "body-file" || o.name == "attach" {
+				out = append(out, o)
+			}
+		}
+		return out
+	}
+	before := files(scan(tokens, nativeFlags()))
+	after := files(scan(words, nativeFlags()))
+	if len(before) != len(after) {
+		return nil
+	}
+	for i, o := range before {
+		if len(o.value) < 2 || o.value[0] != '$' || after[i].name != o.name {
+			continue
+		}
+		index, err := strconv.Atoi(o.value[1:])
+		if err != nil || index < 1 || index > len(parameters) {
+			continue
+		}
+		value := parameters[index-1]
+		target := after[i]
+		if target.end-target.start > 1 {
+			words[target.end-1] = value
+		} else if strings.HasPrefix(words[target.start], "--") {
+			words[target.start] = "--" + target.name + "=" + value
+		} else {
+			prefix := target.prefix
+			if prefix == "" {
+				prefix = "-"
+			}
+			words[target.start] = prefix + "F" + value
+		}
+	}
+	return nil
 }
 
 func (a *application) resolveAliases(args []string) ([]string, error) {
