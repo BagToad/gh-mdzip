@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-labelledby="title description">
+  <title id="title">gh-mdzip</title>
+  <desc id="description">One document. Ready to attach. A community GitHub CLI extension for MDZip.</desc>
+  <rect width="1280" height="380" rx="24" fill="#0d1117"/>
+  <rect x="1" y="1" width="1278" height="378" rx="23" fill="none" stroke="#30363d" stroke-width="2"/>
+  <path d="M1010 72h84l58 58v178h-142z" fill="#161b22" stroke="#484f58" stroke-width="3"/>
+  <path d="M1094 72v58h58" fill="none" stroke="#484f58" stroke-width="3"/>
+  <path d="M1072 108h14m-14 16h14m-14 16h14m-14 16h14m-14 16h14" stroke="#3fb950" stroke-width="6"/>
+  <rect x="1067" y="188" width="24" height="33" rx="6" fill="none" stroke="#3fb950" stroke-width="4"/>
+  <text x="1045" y="278" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="30">.mdz</text>
+  <text x="72" y="91" fill="#3fb950" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="20" letter-spacing="3">GITHUB CLI + MDZIP</text>
+  <text x="68" y="179" fill="#f0f6fc" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="74" font-weight="700">gh-mdzip</text>
+  <text x="72" y="239" fill="#c9d1d9" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="30">One document. Ready to attach.</text>
+  <text x="72" y="310" fill="#8b949e" font-family="ui-monospace,SFMono-Regular,Consolas,monospace" font-size="22">$ gh issue create --attach report.mdz</text>
+</svg>
